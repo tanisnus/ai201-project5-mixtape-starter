@@ -7,6 +7,70 @@ one feature flows end to end, and the organizational patterns the app follows.
 
 ---
 
+## AI usage
+
+This section is an honest account of how I used an AI coding assistant (Cursor) throughout
+the project — for **environment setup, codebase navigation, and debugging**, not just
+generating code — and, importantly, where I had to verify things myself or where the AI's
+reasoning was incomplete or would have led me wrong.
+
+### Environment setup
+- **What I asked:** why `flask run` failed with `command not found` even inside an activated
+  `.venv`.
+- **What it helped with:** it inspected `.venv/pyvenv.cfg` and `bin/activate` and found the
+  venv had been created when the project folder still had a different name (a space vs. a
+  hyphen). Virtualenvs hardcode their absolute path into `activate`, so activation was putting
+  a non-existent directory on `PATH`. It recreated the venv and reinstalled `requirements.txt`.
+- **Verification:** I confirmed the fix by re-running `flask --version` / `pytest` and getting
+  real output rather than "command not found."
+
+### Codebase navigation
+- **What I asked:** to trace features from route → service and to produce the codebase map at
+  the top of this doc.
+- **What it helped with:** quickly summarizing the layering (`routes/` are thin, `services/`
+  hold logic), the blueprint→URL-prefix mapping in `app.py`, and the fact that
+  `playlist_entries` is a *rich* join table carrying `position`/`added_by`/`added_at`.
+- **Where I verified myself:** I read `app.py`, `models.py`, and each route/service to confirm
+  every claim before trusting it — e.g. checking the actual `url_prefix` values and that
+  `get_playlist_songs()` really orders by `position`. The map reflects the code, not a guess
+  from the file tree.
+
+### Debugging (per bug)
+My workflow was **reproduce first, then read, then ask AI to confirm my reading, then fix,
+then verify by running** — never "ask the AI to find the bug."
+- **Issue #1 (streak):** after I flagged the `and today.weekday() != 6` term myself, I asked
+  the AI to confirm that Python's `datetime.weekday()` returns 6 for Sunday (vs.
+  `isoweekday()` which returns 7). I verified this in a REPL rather than taking it on faith.
+- **Issue #5 (playlist):** the `songs[:-1]` slice was unambiguous once located. I only used AI
+  to sanity-check the empty-list edge case (`[][:-1] == []`, so the original didn't crash on
+  empty playlists), which I confirmed by running it.
+- **Issue #4 (rating):** this bug is invisible when reading `rate_song()` alone. I asked the
+  AI to compare `add_to_playlist()` and `rate_song()` structurally; it corroborated that the
+  only material difference is the missing `create_notification()` call — which I had already
+  spotted by reading both side by side.
+
+### Where the AI was incomplete or would have misled me
+- **Issue #3 — the important one.** Reading the code (and the AI's surface-level reasoning)
+  both suggested a *guaranteed* duplicate-rows bug: `search_songs()` outer-joins `song_tags`
+  with no `.distinct()`, so a multi-tag song fans out to multiple rows. That conclusion was
+  **plausible but wrong for the live code**. Only by *running* it did I discover the SQL does
+  return 3 rows but SQLAlchemy's legacy `Query` auto-deduplicates single-entity results, so
+  the endpoint returns 1. Reproduction — not reading, and not the AI — is what corrected me. I
+  swapped #3 for the reproducible #4 rather than "fixing" a bug that doesn't currently manifest.
+- **A latent bug the AI's framing missed.** While building a *control* check for Issue #4, the
+  `add_to_playlist()` path crashed with `NOT NULL constraint failed: playlist_entries.position`
+  — appending to the plain `playlist.songs` M2M doesn't populate the required `position`
+  column. Running the code surfaced a separate real bug that neither the initial read nor the
+  AI's summary had anticipated.
+
+### Bottom line
+AI accelerated navigation and confirmed diagnoses I had already reached by reading and
+reproducing. Every fix was validated by executing controlled inputs and the existing `pytest`
+suite (final: **13 passed**), not by trusting that an edit looked correct. The one time a
+read-only diagnosis looked convincing but was wrong (#3), running the code caught it.
+
+---
+
 ## Main files and their responsibilities
 
 ### `app.py` — application factory + DB setup
@@ -419,21 +483,15 @@ not be reproduced through the running code (see the note at the end) and was swa
 **Status:** all three chosen bugs (#1, #5, #4) were first reproduced on demand with the
 inputs/conditions above, then fixed one at a time — each with a targeted change, a
 both-sides-of-the-boundary side-effect check, and its own commit. The full test suite
-(`pytest tests/`) passes (**13 passed**) after all three fixes.
+(`pytest tests/`) passes (**13 passed**) after all three fixes. See the **AI usage** section
+at the top of this document for how AI tools were used during navigation and debugging.
 
-## AI usage summary
+## Commit history
 
-- **Investigation:** I located every suspicious line myself by tracing route → service and
-  reproducing each bug against the seed data. AI was used only *after* I had the relevant code
-  in front of me — to confirm understanding, never to find bugs blind:
-  - Issue #1: confirmed `datetime.weekday()` returns 6 for Sunday (vs. `isoweekday()` = 7),
-    after I'd already flagged the `today.weekday() != 6` term. Verified in the REPL myself.
-  - Issue #5: confirmed the empty-list edge case (`[][:-1] == []`); verified by running it.
-  - Issue #4: asked AI to compare `add_to_playlist()` vs. `rate_song()` structurally, which
-    corroborated the missing `create_notification()` call I had already spotted.
-- **What I did not do:** I did not ask AI to diagnose a bug before reading the code, and in the
-  one case where a code read suggested a "plausible but wrong" conclusion (Issue #3, which
-  *looked* like a guaranteed duplicate bug), running the code is what corrected me — the ORM's
-  auto-uniquing masks it, so it was swapped for the reproducible Issue #4.
-- **Verification discipline:** every fix was confirmed by executing controlled inputs and the
-  existing pytest suite, not by trusting the edit looked right.
+Each fix is a separate commit on the `bugfix/mixtape` branch with a `fix:` prefix:
+
+```
+d422906 fix: notify the song's sharer when their song is rated
+5f5be96 fix: return all songs in a playlist instead of dropping the last one
+a7acfa7 fix: increment listening streak on consecutive days regardless of weekday
+```
