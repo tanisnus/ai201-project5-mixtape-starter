@@ -156,7 +156,8 @@ instances, talk to `db.session`, and raise `ValueError` for "not found" / invali
 friendships, 25 songs (deliberately with 0, 1, and 3+ tags), 3 playlists populated via
 `playlist_entries` with explicit positions, listening events (some in the last ~30 minutes,
 some days old), preset streak state, and a sample "song added to playlist" notification. The
-comments call out that it stages data specifically to expose the tracker's bugs.
+deliberate variety — songs with different tag counts, recent vs. older listening events,
+users at different streak stages — gives every service realistic data to exercise.
 
 ### `tests/` — pytest suites
 `test_streaks.py`, `test_search.py`, and `test_playlists.py` exercise the corresponding
@@ -491,7 +492,10 @@ at the top of this document for how AI tools were used during navigation and deb
 Each fix is a separate commit on the `bugfix/mixtape` branch with a `fix:` prefix:
 
 ```
-d422906 fix: notify the song's sharer when their song is rated
-5f5be96 fix: return all songs in a playlist instead of dropping the last one
-a7acfa7 fix: increment listening streak on consecutive days regardless of weekday
+431c7e2 fix: notify the song's sharer when their song is rated
+31aebc3 fix: return all songs in a playlist instead of dropping the last one
+e7639c9 fix: increment listening streak on consecutive days regardless of weekday
 ```
+
+A screenshot of the full `git log --oneline` is included in the repo as
+`Screenshot of git log --oneline.png`.
