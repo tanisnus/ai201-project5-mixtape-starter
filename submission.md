@@ -356,6 +356,49 @@ not be reproduced through the running code (see the note at the end) and was swa
   `rate_song()` already loads both `song` (so `song.shared_by` is available) and `rater` (so
   `rater.username` is available), so it has everything needed to fire the equivalent
   `song_rated` notification after line 108 — it just never does.
+- **How I found the root cause (navigation path):** started from the symptom "adding notifies
+  me, rating doesn't." Traced the rate path: `POST /songs/<id>/rate` (`routes/songs.py`) →
+  `rate_song()` in `notification_service.py`. Reading `rate_song()` alone showed nothing
+  *wrong* — it correctly upserts the `Rating`. The insight came from **comparing sibling
+  functions in the same file**: `add_to_playlist()` (the "adding" path that *does* notify)
+  ends with a `create_notification(...)` call keyed off `song.shared_by`, while `rate_song()`
+  has no such block. The symptom was an asymmetry, and the two functions sitting side by side
+  made the asymmetry the cause. This is a bug you cannot see by reading one function in
+  isolation — only by reading the notify path and the non-notify path together.
+- **How AI was used here:** I asked AI to compare the two blocks — "what's the structural
+  difference between `add_to_playlist()` and `rate_song()`?" — which confirmed the only
+  material difference is the missing `create_notification()` call. I had already spotted it by
+  reading both; AI corroborated rather than discovered.
+- **The root cause (precise):** `rate_song()` performs the rating write (`db.session.commit()`)
+  and returns, but never creates a `Notification`. The notification system works fine
+  (`create_notification()` and `add_to_playlist()` prove it) — this is a **missing side
+  effect**, not a broken pipeline. The feature contract (mirroring playlist-adds) requires that
+  when someone rates a song they didn't share, the original sharer is notified; that step was
+  simply never implemented in `rate_song()`.
+- **My fix and side-effect check:** added a notify block after the commit, mirroring
+  `add_to_playlist()` — guarded so a user rating their **own** song does not notify themselves.
+
+```108:116:services/notification_service.py
+    db.session.commit()
+
+    # Notify the person who originally shared the song (if it wasn't them who rated it)
+    if song.shared_by != user_id:
+        create_notification(
+            user_id=song.shared_by,
+            notification_type="song_rated",
+            body=f"{rater.username} rated your song '{song.title}' {score}/5.",
+        )
+```
+
+  I placed it *after* `db.session.commit()` so the rating is durable before we generate the
+  notification (and `create_notification()` runs its own commit), matching the ordering in
+  `add_to_playlist()`. Side-effect check: a third-party rating now creates exactly one
+  `song_rated` notification for the sharer (verified body text and that it's retrievable via
+  `get_notifications()`, the path `GET /users/<id>/notifications` uses); the rating itself is
+  still persisted (`score == 5`); a **self-rating** creates no notification (boundary of the
+  `song.shared_by != user_id` guard); and the existing-rating update branch is untouched. Ran
+  the full suite `pytest tests/` → **13 passed**. The change is purely additive — the rating
+  upsert logic and return value are unchanged.
 
 ### Note on Issue #3 — could not reproduce (why it was swapped out)
 
@@ -373,5 +416,24 @@ not be reproduced through the running code (see the note at the end) and was swa
   Following the "reproduce before fixing" discipline, I swapped Issue #3 for the cleanly
   reproducible Issue #4.
 
-**State at this checkpoint:** all three chosen bugs (#1, #5, #4) can be triggered on demand
-with the inputs/conditions above. No application code has been modified yet.
+**Status:** all three chosen bugs (#1, #5, #4) were first reproduced on demand with the
+inputs/conditions above, then fixed one at a time — each with a targeted change, a
+both-sides-of-the-boundary side-effect check, and its own commit. The full test suite
+(`pytest tests/`) passes (**13 passed**) after all three fixes.
+
+## AI usage summary
+
+- **Investigation:** I located every suspicious line myself by tracing route → service and
+  reproducing each bug against the seed data. AI was used only *after* I had the relevant code
+  in front of me — to confirm understanding, never to find bugs blind:
+  - Issue #1: confirmed `datetime.weekday()` returns 6 for Sunday (vs. `isoweekday()` = 7),
+    after I'd already flagged the `today.weekday() != 6` term. Verified in the REPL myself.
+  - Issue #5: confirmed the empty-list edge case (`[][:-1] == []`); verified by running it.
+  - Issue #4: asked AI to compare `add_to_playlist()` vs. `rate_song()` structurally, which
+    corroborated the missing `create_notification()` call I had already spotted.
+- **What I did not do:** I did not ask AI to diagnose a bug before reading the code, and in the
+  one case where a code read suggested a "plausible but wrong" conclusion (Issue #3, which
+  *looked* like a guaranteed duplicate bug), running the code is what corrected me — the ORM's
+  auto-uniquing masks it, so it was swapped for the reproducible Issue #4.
+- **Verification discipline:** every fix was confirmed by executing controlled inputs and the
+  existing pytest suite, not by trusting the edit looked right.
