@@ -276,6 +276,36 @@ not be reproduced through the running code (see the note at the end) and was swa
   is why the count is off by exactly one and it's always the *last* song (never a middle one).
   Note the mismatch with the docstring on lines 42/51, which promise "all songs" — the code
   contradicts its own contract.
+- **How I found the root cause (navigation path):** started from the symptom "last song
+  missing." Traced the read path: `GET /playlists/<id>/songs` (`routes/playlists.py`,
+  `get_songs`) → `get_playlist_songs()` (`playlist_service.py`). Read the function top to
+  bottom. The SQL query already `order_by(asc(position))`, so I first suspected the query, but
+  reproducing showed it returns all 7 rows — meaning the query is fine and the loss happens
+  *after*. That pushed my eye to the single remaining line, the return, where `songs[:-1]`
+  stood out immediately: a slice that removes the last element in a function whose docstring
+  says it returns *all* songs. That contradiction was the moment of confidence.
+- **How AI was used here:** none needed for diagnosis — `[:-1]` is unambiguous once located.
+  I only used AI to double-check the empty-list edge case (`[][:-1]` evaluates to `[]`, so the
+  original code didn't crash on empty playlists), which I then confirmed by running it.
+- **The root cause (precise):** the return statement sliced the result list with `songs[:-1]`,
+  which returns every element except the last. Because the query returns songs ordered
+  ascending by `playlist_entries.position`, the excluded element is always the highest-position
+  (most recently added) song. The query itself was correct and complete; the off-by-one was
+  purely in the serialization slice. There is no scenario where dropping the last element is
+  desired — the docstring explicitly promises all songs — so the slice was simply wrong.
+- **My fix and side-effect check:** changed the comprehension to iterate the full list.
+
+```66:66:services/playlist_service.py
+    return [song.to_dict() for song in songs]
+```
+
+  Side-effect check: reseeded and confirmed the 7-song "Late Night Vibes" now returns **7**
+  songs with the previously missing highest-position song present and last, and ordering
+  preserved (positions ascending). Boundary checks on both sides of "how many songs": a
+  **single-song** playlist now returns 1 (the old code returned 0 — the most visible form of
+  this bug), and an **empty** playlist returns 0 without error. Ran `pytest tests/test_playlists.py`
+  → **3 passed**. The change only removes the truncation; ordering and the not-found path are
+  untouched.
 
 ### Issue #4 — Rating a song does not notify the sharer
 
